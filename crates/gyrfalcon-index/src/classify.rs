@@ -36,7 +36,13 @@ pub fn classify(rel_path: &str) -> ModuleInfo {
     if parts.len() < 2 {
         return info;
     }
-    info.category = Some(parts[0].to_string());
+    // Модули самой конфигурации: в выгрузке `Ext/…Module.bsl`, в проекте EDT —
+    // `Configuration/…Module.bsl`. Категория одна, иначе один и тот же модуль
+    // приложения назывался бы по-разному в зависимости от раскладки.
+    info.category = Some(match (parts[0], parts.len()) {
+        ("Configuration", 2) => "Ext".to_string(),
+        (категория, _) => категория.to_string(),
+    });
     info.object_name = Some(parts[1].to_string());
 
     // Модуль формы: .../Forms/<Имя>/Ext/Form/Module.bsl
@@ -116,5 +122,38 @@ mod tests {
     #[test]
     fn неопознанный_путь_не_выдумывает_категорию() {
         assert_eq!(classify("Module.bsl"), ModuleInfo::default());
+    }
+
+    #[test]
+    fn edt_общий_модуль() {
+        let i = classify("CommonModules/ОбщегоНазначения/Module.bsl");
+        assert_eq!(i.category.as_deref(), Some("CommonModules"));
+        assert_eq!(i.object_name.as_deref(), Some("ОбщегоНазначения"));
+        assert_eq!(i.module_type.as_deref(), Some("Module"));
+        assert!(!i.is_form);
+        assert!(is_common_module(&i));
+    }
+
+    #[test]
+    fn edt_модуль_приложения_той_же_категории_что_в_выгрузке() {
+        let edt = classify("Configuration/ManagedApplicationModule.bsl");
+        assert_eq!(edt, classify("Ext/ManagedApplicationModule.bsl"));
+        assert_eq!(edt.category.as_deref(), Some("Ext"));
+    }
+
+    #[test]
+    fn edt_модуль_объекта_и_формы() {
+        let obj = classify("Catalogs/Товары/ObjectModule.bsl");
+        assert_eq!(obj.category.as_deref(), Some("Catalogs"));
+        assert_eq!(obj.object_name.as_deref(), Some("Товары"));
+        assert_eq!(obj.module_type.as_deref(), Some("ObjectModule"));
+        assert!(!obj.is_form);
+
+        let form = classify("Reports/ОстаткиТоваров/Forms/ФормаОтчета/Module.bsl");
+        assert!(form.is_form);
+        assert_eq!(form.category.as_deref(), Some("Reports"));
+        assert_eq!(form.object_name.as_deref(), Some("ОстаткиТоваров"));
+        assert_eq!(form.form_name.as_deref(), Some("ФормаОтчета"));
+        assert_eq!(form.module_type.as_deref(), Some("Module"));
     }
 }

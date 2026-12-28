@@ -683,8 +683,18 @@ fn реквизиты_модуля(
         if let Some((категория, объект, путь)) = строка_модуля(conn, m)?
         {
             let mut out = HashSet::new();
-            if let Some(форма) = путь.strip_suffix("/Ext/Form/Module.bsl") {
-                let файл = format!("{форма}/Ext/Form.xml");
+            // В проекте EDT модуль формы лежит рядом с `Form.form`, без `Ext`.
+            let файл_формы = путь
+                .strip_suffix("/Ext/Form/Module.bsl")
+                .map(|ф| format!("{ф}/Ext/Form.xml"))
+                .or_else(|| {
+                    путь
+                        .strip_suffix("/Module.bsl")
+                        .filter(|ф| ф.contains("/Forms/") || ф.contains("CommonForms/"))
+                        .filter(|ф| !ф.ends_with("/Ext"))
+                        .map(|ф| format!("{ф}/Form.form"))
+                });
+            if let Some(файл) = файл_формы {
                 // COLLATE NOCASE во всех запросах ниже — не вкус: индексы
                 // `idx_*_object` построены с ним, и без него SQLite перебирает
                 // таблицу целиком на каждый вызов (план запроса 13.10.2026:
@@ -696,12 +706,11 @@ fn реквизиты_модуля(
                     &[&объект, &файл],
                     &mut out,
                 )?;
-            } else if путь.ends_with("/Ext/ManagerModule.bsl") && категория == "Enums"
-            {
+            } else if путь.ends_with("/ManagerModule.bsl") && категория == "Enums" {
                 // Значения своего перечисления в модуле его менеджера — голые
                 // имена. Замер на ДО 13.10.2026: 595 из 616 ложных тревог.
                 значения_перечислений(conn, Some(&объект), &mut out)?;
-            } else if путь.ends_with("/Ext/ManagerModule.bsl") {
+            } else if путь.ends_with("/ManagerModule.bsl") {
                 // В модуле менеджера предопределённые элементы своего объекта —
                 // голые имена: `Ссылка = ПрочиеНалогиИСборы;`. Замер на БП
                 // 13.10.2026: 10 из 11 ложных тревог первого прогона — они.

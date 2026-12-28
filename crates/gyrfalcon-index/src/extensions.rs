@@ -48,6 +48,7 @@
 //! же кодом, но НА ЖИВОМ КОРПУСЕ НЕ ПРОВЕРЕНЫ — сказано прямо, чтобы разбор
 //! этих двух не считался подтверждённым.
 
+use crate::layout::{self, SourceFormat};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,8 @@ pub struct Extension {
     /// почему перехватчик называется не как цель.
     pub name_prefix: Option<String>,
     pub root: PathBuf,
+    /// Раскладка своя: расширение может вестись в EDT при конфигурации в XML.
+    pub format: SourceFormat,
 }
 
 /// Один перехват — строка таблицы.
@@ -102,51 +105,112 @@ pub fn extension_dirs(src: &Path) -> Vec<PathBuf> {
             out.push(dir);
         }
     }
+    out.extend(проекты_расширений_edt(parent));
     out
 }
 
-/// Каталог сам является выгрузкой расширения, а не контейнером.
-fn одно_расширение(dir: &Path) -> bool {
-    dir.join("Configuration.xml").is_file()
+/// Проекты-расширения EDT, лежащие рядом с проектом конфигурации.
+///
+/// В рабочей области EDT расширение — отдельный проект-сосед с любым именем,
+/// а связь записана в его `DT-INF/PROJECT.PMF`: `Base-Project: <имя проекта>`.
+/// Искать по каталогам `ext`/`cfe` тут мало: их там не бывает.
+///
+/// Базовый проект указан и у проектов внешних обработок. Манифеста конфигурации
+/// у них нет, в индекс они не идут, и следить за их правками нельзя: отметка
+/// «индекс отстал» горела бы от чужих файлов.
+fn проекты_расширений_edt(проект: &Path) -> Vec<PathBuf> {
+    if !проект.join("DT-INF").is_dir() {
+        return Vec::new();
+    }
+    let Some(имя) = имя_проекта_edt(проект) else {
+        return Vec::new();
+    };
+    let Some(Ok(соседи)) = проект.parent().map(std::fs::read_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = соседи
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p != проект && базовый_проект(p).as_deref() == Some(имя.as_str()))
+        .filter(|p| layout::detect(p).is_some())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Имя проекта EDT: `<name>` из `.project`, без него — имя каталога.
+fn имя_проекта_edt(проект: &Path) -> Option<String> {
+    std::fs::read_to_string(проект.join(".project"))
+        .ok()
+        .and_then(|t| {
+            let (_, хвост) = t.split_once("<name>")?;
+            let (имя, _) = хвост.split_once("</name>")?;
+            Some(имя.trim().to_string())
+        })
+        .or_else(|| Some(проект.file_name()?.to_str()?.to_string()))
+}
+
+/// `Base-Project` из `DT-INF/PROJECT.PMF`.
+///
+/// Файл — манифест Java: строка длиннее 72 байт переносится, продолжение
+/// начинается с пробела. Перенос идёт по байтам и рвёт кириллицу посередине
+/// буквы, поэтому склейка — до разбора UTF-8.
+fn базовый_проект(проект: &Path) -> Option<String> {
+    let raw = std::fs::read(проект.join("DT-INF").join("PROJECT.PMF")).ok()?;
+    let mut склеено: Vec<u8> = Vec::with_capacity(raw.len());
+    for строка in raw.split(|b| *b == b'\n') {
+        let строка = строка.strip_suffix(b"\r").unwrap_or(строка);
+        match строка.strip_prefix(b" ") {
+            Some(продолжение) => склеено.extend_from_slice(продолжение),
+            None => {
+                склеено.push(b'\n');
+                склеено.extend_from_slice(строка);
+            }
+        }
+    }
+    String::from_utf8_lossy(&склеено)
+        .lines()
+        .find_map(|l| l.strip_prefix("Base-Project:"))
+        .map(|v| v.trim().to_string())
+}
+
+/// Расширение в самом каталоге `dir`; `None` — это не выгрузка расширения.
+///
+/// `имя_по_каталогу` — для контейнера с XML: на имени каталога держатся адреса
+/// индексов, собранных до 0.1.19. В EDT имя берётся из манифеста всегда:
+/// каталог там — имя проекта, и совпадать с именем расширения он не обязан.
+fn расширение_в(dir: &Path, имя_по_каталогу: bool) -> Option<Extension> {
+    let (root, format) = layout::detect(dir)?;
+    let m = parse_manifest(&layout::manifest(&root, format));
+    let name = match m.name {
+        Some(n) if !(имя_по_каталогу && format == SourceFormat::Xml) => n,
+        _ => имя_каталога(dir),
+    };
+    Some(Extension {
+        name,
+        // `Patch` — умолчание: EDT в `.mdo` его не пишет, выгрузка — всегда.
+        purpose: m
+            .purpose
+            .or_else(|| (format == SourceFormat::Edt).then(|| "Patch".to_string())),
+        name_prefix: m.prefix,
+        root,
+        format,
+    })
 }
 
 /// Расширения в каталоге `ext`/`cfe`: сам каталог, если в нём лежит
 /// `Configuration.xml`, иначе — по одному подкаталогу на расширение.
 pub fn collect_extensions(dir: &Path) -> Vec<Extension> {
-    if одно_расширение(dir) {
-        let m = parse_manifest(&dir.join("Configuration.xml"));
-        let name = m.name.unwrap_or_else(|| имя_каталога(dir));
-        return vec![Extension {
-            name,
-            purpose: m.purpose,
-            name_prefix: m.prefix,
-            root: dir.to_path_buf(),
-        }];
+    if let Some(одно) = расширение_в(dir, false) {
+        return vec![одно];
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for e in rd.flatten() {
-        let root = e.path();
-        if !root.is_dir() {
-            continue;
-        }
-        let manifest = root.join("Configuration.xml");
-        if !manifest.is_file() {
-            continue;
-        }
-        // Имя — по каталогу, как до 0.1.19: на нём держатся адреса уже
-        // собранных индексов, а в выгрузке каталог и так назван по расширению.
-        let name = имя_каталога(&root);
-        let m = parse_manifest(&manifest);
-        out.push(Extension {
-            name,
-            purpose: m.purpose,
-            name_prefix: m.prefix,
-            root,
-        });
-    }
+    let mut out: Vec<Extension> = rd
+        .flatten()
+        .filter_map(|e| расширение_в(&e.path(), true))
+        .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
@@ -172,6 +236,7 @@ fn имя_каталога(dir: &Path) -> String {
 #[derive(Debug, Clone)]
 pub struct Корень {
     pub dir: PathBuf,
+    pub format: SourceFormat,
     /// `None` — основная конфигурация.
     pub extension: Option<Extension>,
 }
@@ -184,12 +249,14 @@ pub struct Корень {
 pub fn корни(src: &Path) -> Vec<Корень> {
     let mut out = vec![Корень {
         dir: src.to_path_buf(),
+        format: layout::detect(src).map_or(SourceFormat::Xml, |(_, f)| f),
         extension: None,
     }];
     for d in extension_dirs(src) {
         for ext in collect_extensions(&d) {
             out.push(Корень {
                 dir: ext.root.clone(),
+                format: ext.format,
                 extension: Some(ext),
             });
         }
@@ -212,6 +279,10 @@ pub fn rel_from(src: &Path, path: &Path) -> String {
         if let Ok(r) = path.strip_prefix(parent) {
             return format!("../{}", r.to_string_lossy().replace('\\', "/"));
         }
+        // Проект-сосед в рабочей области EDT: `../../<проект>/src/…`.
+        if let Some(r) = parent.parent().and_then(|p| path.strip_prefix(p).ok()) {
+            return format!("../../{}", r.to_string_lossy().replace('\\', "/"));
+        }
     }
     path.to_string_lossy().replace('\\', "/")
 }
@@ -227,11 +298,12 @@ pub fn корень_файла(src: &Path, path: &Path) -> Option<PathBuf> {
     }
     for d in extension_dirs(src) {
         if let Ok(r) = path.strip_prefix(&d) {
-            if одно_расширение(&d) {
-                return Some(d);
+            if let Some((root, _)) = layout::detect(&d) {
+                return Some(root);
             }
-            let имя = r.components().next()?;
-            return Some(d.join(имя.as_os_str()));
+            let каталог = d.join(r.components().next()?.as_os_str());
+            // У проекта EDT исходники лежат уровнем ниже, в `src`.
+            return Some(layout::detect(&каталог).map_or(каталог, |(root, _)| root));
         }
     }
     None
@@ -328,10 +400,15 @@ fn parse_manifest(path: &Path) -> Манифест {
                 };
                 // MetaDataObject / Configuration / Properties / <поле>
                 let в_свойствах = стек.len() == 4 && стек[2].as_slice() == b"Properties";
+                // EDT: Configuration / <поле> — секции `Properties` там нет.
+                let в_корне = стек.len() == 2;
                 let поле = match тег.as_slice() {
                     b"ConfigurationExtensionPurpose" => Some(&mut out.purpose),
                     b"NamePrefix" => Some(&mut out.prefix),
                     b"Name" if в_свойствах => Some(&mut out.name),
+                    b"configurationExtensionPurpose" if в_корне => Some(&mut out.purpose),
+                    b"namePrefix" if в_корне => Some(&mut out.prefix),
+                    b"name" if в_корне => Some(&mut out.name),
                     _ => None,
                 };
                 if let (Some(поле), Ok(v)) = (поле, t.unescape()) {
@@ -389,6 +466,60 @@ mod тесты_адреса {
             Path::new("C:/p/ext/Доработка/CommonModules/Б/Ext/Module.bsl"),
         );
         assert_eq!(r, "../ext/Доработка/CommonModules/Б/Ext/Module.bsl");
+    }
+
+    #[test]
+    fn расширение_edt_находится_соседним_проектом() {
+        let d = проект("edt-ws");
+        let _ = std::fs::remove_dir_all(d.join("src"));
+        let файл = |p: &str, t: &str| {
+            let p = d.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        let конф = |имя: &str| format!("<m:Configuration><name>{имя}</name></m:Configuration>");
+        let длинное = "база_с_очень_длинным_именем_проекта";
+        файл("база/.project", &format!("<p><name>{длинное}</name></p>"));
+        файл("база/DT-INF/PROJECT.PMF", "Runtime-Version: 8.3.27\r\n");
+        файл("база/src/Configuration/Configuration.mdo", &конф("База"));
+        файл(
+            "дор/src/Configuration/Configuration.mdo",
+            &конф("Доработка"),
+        );
+        файл("чужое/src/Configuration/Configuration.mdo", &конф("Чужое"));
+        файл("чужое/DT-INF/PROJECT.PMF", "Base-Project: другая\r\n");
+        файл("обработки/src/ExternalDataProcessors/О/О.mdo", "<m:X/>");
+        файл(
+            "обработки/DT-INF/PROJECT.PMF",
+            &format!("Base-Project: {длинное}\r\n"),
+        );
+        // Перенос на 72-м байте рвёт букву пополам — так пишет Java.
+        let строка = format!("Base-Project: {длинное}");
+        let (начало, конец) = строка.as_bytes().split_at(71);
+        let pmf = [начало, b"\r\n ", конец, b"\r\n"].concat();
+        std::fs::create_dir_all(d.join("дор/DT-INF")).unwrap();
+        std::fs::write(d.join("дор/DT-INF/PROJECT.PMF"), pmf).unwrap();
+
+        let src = d.join("база/src");
+        let расширения: Vec<_> = корни(&src)
+            .into_iter()
+            .filter_map(|к| {
+                let e = к.extension?;
+                Some((e.name, e.purpose?, rel_from(&src, &к.dir)))
+            })
+            .collect();
+        assert_eq!(
+            расширения,
+            [(
+                "Доработка".to_string(),
+                "Patch".to_string(),
+                "../../дор/src".to_string()
+            )]
+        );
+        assert_eq!(extension_dirs(&src), [d.join("дор")]);
+        let модуль = d.join("дор/src/CommonModules/М/Module.bsl");
+        assert_eq!(корень_файла(&src, &модуль), Some(d.join("дор/src")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Обе раскладки на диске: контейнер `ext/<Имя>` и одно расширение `cfe/`.

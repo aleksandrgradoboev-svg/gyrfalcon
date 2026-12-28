@@ -138,7 +138,7 @@ fn strip_cfg(t: &str) -> &str {
 /// Форма ровно такая у обоих мест, где встречается (обработчик подписки, метод
 /// задания). Иное не разбираем и оставляем `None`: выдумывать разбор формы,
 /// которой не видели, значит наполнить таблицу правдоподобным мусором.
-fn split_handler(h: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn split_handler(h: &str) -> (Option<String>, Option<String>) {
     let parts: Vec<&str> = h.split('.').collect();
     if parts.len() == 3 && parts[0] == "CommonModule" {
         (Some(parts[1].to_string()), Some(parts[2].to_string()))

@@ -27,8 +27,9 @@ pub enum IndexError {
     /// В корне нет `Configuration.xml` — это не выгрузка конфигурации
     /// (не тот каталог, недовыгрузка). Отказ, а не индекс из нулей.
     #[error(
-        "в корне нет Configuration.xml: {0} — это не выгрузка конфигурации в файлы; \
-         укажите каталог, где лежит Configuration.xml основной конфигурации"
+        "в корне нет ни Configuration.xml, ни Configuration/Configuration.mdo: {0} — \
+         это не выгрузка конфигурации в файлы и не проект EDT; \
+         укажите каталог, где лежит манифест основной конфигурации"
     )]
     NoConfiguration(String),
     #[error("ошибка ввода-вывода: {0}")]
@@ -55,8 +56,10 @@ pub mod git;
 pub mod help;
 pub mod incremental;
 pub mod integration;
+pub mod layout;
 pub mod meta;
 pub mod meta2;
+pub mod meta_edt;
 pub mod rank;
 pub mod rebuild;
 pub mod refs;

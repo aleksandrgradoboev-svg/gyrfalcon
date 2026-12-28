@@ -385,11 +385,7 @@ fn поставить_подписку(
             return;
         }
         for p in e.paths {
-            let подходит = p
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("bsl") || x.eq_ignore_ascii_case("xml"));
-            if !подходит {
+            if !gyrfalcon_index::layout::is_indexed(&p) {
                 continue;
             }
             // Счётчик и очередь считают ОДНО И ТО ЖЕ — уникальные файлы.

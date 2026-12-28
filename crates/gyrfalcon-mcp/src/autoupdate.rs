@@ -129,7 +129,10 @@ impl Автодосборка {
             .filter(|p| расширение(p) == "bsl")
             .cloned()
             .collect();
-        let xml = пути.iter().filter(|p| расширение(p) == "xml").count();
+        let xml = пути
+            .iter()
+            .filter(|p| gyrfalcon_index::layout::is_metadata(p))
+            .count();
 
         // Метаданные меняют перекрёстные ссылки — инкремент их не берёт,
         // и дособрать одни модули значило бы оставить индекс расходящимся
