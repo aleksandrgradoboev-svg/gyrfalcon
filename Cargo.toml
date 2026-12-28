@@ -15,8 +15,8 @@ authors = ["Aleksandr Gradoboev"]
 repository = "https://github.com/aleksandrgradoboev-svg/gyrfalcon"
 
 [workspace.dependencies]
-gyrfalcon-parser = { path = "crates/gyrfalcon-parser", version = "0.1.0" }
-gyrfalcon-index  = { path = "crates/gyrfalcon-index",  version = "0.1.0" }
+gyrfalcon-parser = { path = "crates/gyrfalcon-parser", version = "0.2.0" }
+gyrfalcon-index  = { path = "crates/gyrfalcon-index",  version = "0.2.0" }
 
 anyhow = "1"
 thiserror = "2"
