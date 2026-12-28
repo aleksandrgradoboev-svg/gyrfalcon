@@ -35,6 +35,7 @@
 //! восстанавливается: для этого нужен разбор запроса с псевдонимами `КАК`.
 //! Источники — на уровне набора данных.
 
+use crate::layout::SourceFormat;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
 use regex::Regex;
@@ -116,21 +117,21 @@ pub struct Variant {
 
 /// Узел XML: локальное имя, `xsi:type` без префикса, текст, потомки.
 #[derive(Debug, Default)]
-struct Node {
-    name: String,
-    typ: String,
-    text: String,
-    children: Vec<Node>,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) typ: String,
+    pub(crate) text: String,
+    pub(crate) children: Vec<Node>,
 }
 
 impl Node {
-    fn child(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }
-    fn text_of(&self, name: &str) -> String {
+    pub(crate) fn text_of(&self, name: &str) -> String {
         self.child(name).map(|c| c.text.clone()).unwrap_or_default()
     }
-    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+    pub(crate) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
         self.children.iter().filter(move |c| c.name == name)
     }
     /// Текст многоязычной строки: русский вариант, иначе первый.
@@ -150,7 +151,17 @@ fn local(raw: &[u8]) -> String {
     s.rsplit(':').next().unwrap_or("").to_string()
 }
 
+/// Прочитать XML-файл деревом. `None` — не прочитан или испорчен.
+pub(crate) fn read_tree(path: &Path) -> Option<Node> {
+    let raw = std::fs::read(path).ok()?;
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    tree(&String::from_utf8_lossy(raw))
+}
+
 fn tree(text: &str) -> Option<Node> {
+    // Перевод строки в XML — всегда `\n` (XML 1.0, 2.11); quick_xml этого не
+    // делает, и текст запроса зависел бы от того, как файл лёг на диск.
+    let text = &text.replace("\r\n", "\n");
     let mut reader = Reader::from_reader(text.as_bytes());
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = false;
@@ -194,6 +205,12 @@ fn tree(text: &str) -> Option<Node> {
         buf.clear();
     }
     let mut корень = stack.pop()?;
+    // Остался незакрытый узел — файл оборван. Последний потомок верхушки стека
+    // тут не корень документа, а случайный внутренний узел: у оборванного
+    // справочника им оказался бы реквизит, и он лёг бы в индекс объектом.
+    if !stack.is_empty() {
+        return None;
+    }
     корень.children.pop()
 }
 
@@ -365,8 +382,13 @@ fn это_скд(path: &Path) -> bool {
 /// Макет-СКД в выгрузке: (категория, владелец, макет, путь к `Template.xml`).
 pub type TemplateFile = (String, String, String, PathBuf);
 
-/// Макеты-СКД одной выгрузки.
-pub fn files(root: &Path) -> Vec<TemplateFile> {
+/// Макеты-СКД одного корня. В проекте EDT схема лежит файлом `Template.dcs`
+/// прямо в каталоге макета, содержимое — то же.
+pub fn files(root: &Path, format: SourceFormat) -> Vec<TemplateFile> {
+    let файл = match format {
+        SourceFormat::Xml => "Ext/Template.xml",
+        SourceFormat::Edt => "Template.dcs",
+    };
     let mut out = Vec::new();
     let dirs = |p: &Path| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(p)
@@ -381,7 +403,7 @@ pub fn files(root: &Path) -> Vec<TemplateFile> {
     for (cat, cat_path) in dirs(root) {
         if cat == "CommonTemplates" {
             for (t, p) in dirs(&cat_path) {
-                let f = p.join("Ext").join("Template.xml");
+                let f = p.join(файл);
                 if f.is_file() && это_скд(&f) {
                     out.push((cat.clone(), t.clone(), t, f));
                 }
@@ -390,7 +412,7 @@ pub fn files(root: &Path) -> Vec<TemplateFile> {
         }
         for (obj, obj_path) in dirs(&cat_path) {
             for (t, p) in dirs(&obj_path.join("Templates")) {
-                let f = p.join("Ext").join("Template.xml");
+                let f = p.join(файл);
                 if f.is_file() && это_скд(&f) {
                     out.push((cat.clone(), obj.clone(), t, f));
                 }
@@ -403,7 +425,14 @@ pub fn files(root: &Path) -> Vec<TemplateFile> {
 
 /// Имя основной схемы отчёта из его описания, если она задана.
 fn основная_схема(root: &Path, category: &str, owner: &str) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(category).join(format!("{owner}.xml"))).ok()?;
+    let dir = root.join(category);
+    let text = std::fs::read_to_string(dir.join(format!("{owner}.xml")))
+        .or_else(|_| std::fs::read_to_string(dir.join(owner).join(format!("{owner}.mdo"))))
+        .ok()?;
+    if let Some(хвост) = text.split("<mainDataCompositionSchema>").nth(1) {
+        let ссылка = хвост.split('<').next()?;
+        return ссылка.rsplit(".Template.").next().map(str::to_string);
+    }
     let start = text.find("<MainDataCompositionSchema>")? + "<MainDataCompositionSchema>".len();
     let end = text[start..].find('<')? + start;
     text[start..end]
@@ -597,7 +626,7 @@ mod tests {
             "<Report><MainDataCompositionSchema>Report.Ведомость.Template.Схема</MainDataCompositionSchema></Report>",
         )
         .unwrap();
-        let f = files(&dir);
+        let f = files(&dir, SourceFormat::Xml);
         let имена: Vec<(&str, &str, &str)> = f
             .iter()
             .map(|(к, в, м, _)| (к.as_str(), в.as_str(), м.as_str()))

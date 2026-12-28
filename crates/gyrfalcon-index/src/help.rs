@@ -1,6 +1,7 @@
 //! Пользовательская встроенная справка Ext/Help в том же индексе, что и проект.
 //! Источник истины — подключённые исходники, не отдельная общая KB.
 
+use crate::layout::{self, SourceFormat};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -361,9 +362,10 @@ fn collect(
     let mut files = Vec::new();
     let mut report = HelpReport::default();
     let mut hashes = HashSet::new();
+    let edt = matches!(layout::detect(root), Some((_, SourceFormat::Edt)));
     for entry in WalkDir::new(root).into_iter() {
         let entry = entry.map_err(|e| format!("ошибка обхода Ext/Help: {e}"))?;
-        if !entry.file_type().is_file() || !is_help_html(entry.path()) {
+        if !entry.file_type().is_file() || !is_help_html(entry.path(), edt) {
             continue;
         }
         report.html_files += 1;
@@ -471,12 +473,13 @@ fn collect(
     Ok((files, report))
 }
 
-fn is_help_html(path: &Path) -> bool {
+/// Страница справки: `…/Ext/Help/ru.html` в выгрузке, `…/Help/ru.html` в EDT.
+fn is_help_html(path: &Path, edt: bool) -> bool {
     let parts: Vec<_> = path.components().collect();
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("html"))
         && parts.windows(2).any(|w| {
-            w[0].as_os_str().eq_ignore_ascii_case("Ext")
+            (edt || w[0].as_os_str().eq_ignore_ascii_case("Ext"))
                 && w[1].as_os_str().eq_ignore_ascii_case("Help")
         })
 }
@@ -522,12 +525,14 @@ fn decode_entities(s: &str) -> String {
 }
 
 fn config_version(root: &Path) -> Result<String, String> {
-    let path = root.join("Configuration.xml");
-    if !path.is_file() {
+    let Some((root, format)) = layout::detect(root) else {
         return Ok(String::new());
-    }
+    };
+    let path = layout::manifest(&root, format);
     let mut reader = Reader::from_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut buf = Vec::new();
+    // В манифесте EDT свойства лежат прямо в корне, секции `Properties` нет.
+    let edt = format == SourceFormat::Edt;
     let mut in_properties = false;
     let mut in_version = false;
     loop {
@@ -536,7 +541,9 @@ fn config_version(root: &Path) -> Result<String, String> {
                 let name = e.local_name();
                 if name.as_ref() == b"Properties" {
                     in_properties = true;
-                } else if in_properties && name.as_ref() == b"Version" {
+                } else if (in_properties && name.as_ref() == b"Version")
+                    || (edt && name.as_ref() == b"version")
+                {
                     in_version = true;
                 }
             }

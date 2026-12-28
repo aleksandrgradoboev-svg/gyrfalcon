@@ -26,8 +26,10 @@ use crate::extensions;
 use crate::forms;
 use crate::help;
 use crate::integration;
+use crate::layout::{self, SourceFormat};
 use crate::meta;
 use crate::meta2;
+use crate::meta_edt;
 use crate::refs;
 use crate::resolve::{self, MethodRef, ResolutionStats, ResolveTables};
 use crate::{IndexError, Result};
@@ -110,6 +112,8 @@ pub struct BuildReport {
     pub meta_unreadable: u64,
     pub meta_ms: u64,
     pub files_unreadable: u64,
+    /// Раскладка основной конфигурации.
+    pub format: Option<SourceFormat>,
     pub files_with_parse_errors: u64,
     pub walk_ms: u64,
     pub parse_ms: u64,
@@ -139,7 +143,15 @@ pub(crate) struct ModuleData {
 /// одним `rename` — так полная пересборка проходит под работающим сервером,
 /// который на время сборки индекс не отдаёт и файл отпускает (MCP-07 п. 11,
 /// [`crate::rebuild`]). Неудачная сборка оставляет `out` нетронутым.
+///
+/// `src` — каталог выгрузки, каталог `src` проекта EDT или корень такого
+/// проекта. В индекс пишется найденный корень исходников: от него считаются
+/// все адреса, и инкремент со сторожем свежести обязаны видеть тот же.
 pub fn build(src: &Path, out: &Path, dict: Option<&Path>) -> Result<BuildReport> {
+    // Каталог без манифеста отвергает `собрать`: отказ обязан пройти тот же
+    // путь, что и любой другой, — с уборкой остатков прошлой сборки.
+    let найденный = layout::detect(src).map(|(корень, _)| корень);
+    let src = найденный.as_deref().unwrap_or(src);
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -191,9 +203,10 @@ fn собрать(
     let t = Instant::now();
     // Без манифеста у корня это не выгрузка: не тот каталог или недовыгрузка.
     // Собранный по нему индекс отвечал бы нулями, неотличимыми от «нет такого».
-    if !src.join("Configuration.xml").is_file() {
+    let Some((_, format)) = layout::detect(src) else {
         return Err(IndexError::NoConfiguration(src.display().to_string()));
-    }
+    };
+    report.format = Some(format);
     let корни = extensions::корни(src);
     let mut paths = gyrfalcon_parser::scan::collect_modules(src);
     if paths.is_empty() {
@@ -632,7 +645,10 @@ fn write_metadata(
 ) -> Result<Vec<refs::MetaRef>> {
     let objects: Vec<(String, PathBuf)> = корни
         .iter()
-        .flat_map(|к| meta::collect_objects(&к.dir))
+        .flat_map(|к| match к.format {
+            SourceFormat::Xml => meta::collect_objects(&к.dir),
+            SourceFormat::Edt => meta_edt::collect_objects(&к.dir),
+        })
         .collect();
     if objects.is_empty() {
         // Выгрузка без единого объекта метаданных — не поломка: индекс могли
@@ -641,10 +657,13 @@ fn write_metadata(
         return Ok(Vec::new());
     }
 
-    let parsed: Vec<(meta::MetaObject, Vec<meta::PredefinedItem>)> = objects
+    let mut parsed: Vec<(meta::MetaObject, Vec<meta::PredefinedItem>)> = objects
         .par_iter()
         .filter_map(|(cat, path)| {
             let rel = rel_of(src, path);
+            if это_edt(path) {
+                return meta_edt::parse_object(path, cat, &rel);
+            }
             let obj = meta::parse_object(path, cat, &rel)?;
             // Предопределённые лежат отдельным файлом рядом с объектом.
             // У плоского XML каталога-спутника нет — тогда их просто нет.
@@ -655,6 +674,12 @@ fn write_metadata(
         .collect();
 
     report.meta_unreadable = objects.len() as u64 - parsed.len() as u64;
+    // Языки в EDT записаны в манифесте, отдельного файла у них нет.
+    for к in корни.iter().filter(|к| к.format == SourceFormat::Edt) {
+        let манифест = layout::manifest(&к.dir, к.format);
+        let языки = meta_edt::parse_languages(&манифест, &rel_of(src, &манифест));
+        parsed.extend(языки.into_iter().map(|язык| (язык, Vec::new())));
+    }
 
     // Ключи основной конфигурации — чтобы строка расширения, повторяющая
     // оригинал, не легла второй (см. `без_повторов`). Пометка `Adopted`
@@ -909,6 +934,22 @@ fn category_files(src: &Path, category: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Файлы категории одного корня в его раскладке.
+fn файлы_корня(к: &extensions::Корень, category: &str) -> Vec<(String, PathBuf)> {
+    match к.format {
+        SourceFormat::Xml => category_files(&к.dir, category),
+        SourceFormat::Edt => meta_edt::category_files(&к.dir, category),
+    }
+}
+
+/// Файл проекта EDT — разбирать его надо `meta_edt`.
+fn это_edt(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|x| x.to_str()),
+        Some("mdo" | "form")
+    )
+}
+
 /// Собрать пути файлов-спутников: `<Категория>/<Имя>/Ext/<файл>`.
 ///
 /// Обход идёт по каталогам категории, а не по всем файлам дерева: у роли и
@@ -987,34 +1028,59 @@ fn write_metadata2(
 ) -> Result<()> {
     // Файлы — по всем корням; адрес — от `src` (у расширения `../ext/…`).
     let файлы = |кат: &str| -> Vec<(String, PathBuf)> {
-        корни
-            .iter()
-            .flat_map(|к| category_files(&к.dir, кат))
-            .collect()
+        корни.iter().flat_map(|к| файлы_корня(к, кат)).collect()
     };
-    let спутники = |кат: &str, хвост: &str| -> Vec<(String, PathBuf)> {
+    // Хвост у каждой раскладки свой: `xml` — для выгрузки, `edt` — для проекта.
+    let спутники = |кат: &str, xml: &str, edt: &str| -> Vec<(String, PathBuf)> {
         корни
             .iter()
-            .flat_map(|к| companion_files(&к.dir, кат, хвост))
+            .flat_map(|к| {
+                let хвост = match к.format {
+                    SourceFormat::Xml => xml,
+                    SourceFormat::Edt => edt,
+                };
+                companion_files(&к.dir, кат, хвост)
+            })
             .collect()
     };
     let mut повторы = 0u64;
 
     let subs: Vec<meta2::EventSubscription> = файлы("EventSubscriptions")
         .par_iter()
-        .filter_map(|(_, p)| meta2::parse_event_subscription(p, &rel_of(src, p)))
+        .filter_map(|(_, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_event_subscription
+            } else {
+                meta2::parse_event_subscription
+            };
+            разобрать(p, &rel_of(src, p))
+        })
         .collect();
     let subs = без_повторов(subs, |s| &s.file, |s| s.name.to_lowercase(), &mut повторы);
 
     let jobs: Vec<meta2::ScheduledJob> = файлы("ScheduledJobs")
         .par_iter()
-        .filter_map(|(_, p)| meta2::parse_scheduled_job(p, &rel_of(src, p)))
+        .filter_map(|(_, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_scheduled_job
+            } else {
+                meta2::parse_scheduled_job
+            };
+            разобрать(p, &rel_of(src, p))
+        })
         .collect();
     let jobs = без_повторов(jobs, |j| &j.file, |j| j.name.to_lowercase(), &mut повторы);
 
     let opts: Vec<meta2::FunctionalOption> = файлы("FunctionalOptions")
         .par_iter()
-        .filter_map(|(_, p)| meta2::parse_functional_option(p, &rel_of(src, p)))
+        .filter_map(|(_, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_functional_option
+            } else {
+                meta2::parse_functional_option
+            };
+            разобрать(p, &rel_of(src, p))
+        })
         .collect();
     let opts = без_повторов(opts, |o| &o.file, |o| o.name.to_lowercase(), &mut повторы);
 
@@ -1023,15 +1089,23 @@ fn write_metadata2(
     // тем же правилом, что у остальных таблиц, — первым идёт основной корень.
     let common: Vec<meta2::CommonModuleFlags> = файлы("CommonModules")
         .par_iter()
-        .filter_map(|(_, p)| meta2::parse_common_module(p, &rel_of(src, p)))
+        .filter_map(|(_, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_common_module
+            } else {
+                meta2::parse_common_module
+            };
+            разобрать(p, &rel_of(src, p))
+        })
         .collect();
     let common =
         без_повторов(common, |m| &m.file, |m| m.name.to_lowercase(), &mut повторы);
 
-    let rights: Vec<meta2::RoleRight> = спутники("Roles", "Ext/Rights.xml")
-        .par_iter()
-        .flat_map(|(role, p)| meta2::parse_role_rights(p, role, &rel_of(src, p)))
-        .collect();
+    let rights: Vec<meta2::RoleRight> =
+        спутники("Roles", "Ext/Rights.xml", "Rights.rights")
+            .par_iter()
+            .flat_map(|(role, p)| meta2::parse_role_rights(p, role, &rel_of(src, p)))
+            .collect();
     let rights = без_повторов(
         rights,
         |r| &r.file,
@@ -1039,11 +1113,25 @@ fn write_metadata2(
         &mut повторы,
     );
 
-    let content: Vec<meta2::ExchangeContentItem> =
-        спутники("ExchangePlans", "Ext/Content.xml")
-            .par_iter()
-            .flat_map(|(plan, p)| meta2::parse_exchange_content(p, plan, &rel_of(src, p)))
-            .collect();
+    // В EDT состав лежит в самом `.mdo` плана, а не файлом-спутником.
+    let планы: Vec<(String, PathBuf)> = корни
+        .iter()
+        .flat_map(|к| match к.format {
+            SourceFormat::Xml => companion_files(&к.dir, "ExchangePlans", "Ext/Content.xml"),
+            SourceFormat::Edt => meta_edt::category_files(&к.dir, "ExchangePlans"),
+        })
+        .collect();
+    let content: Vec<meta2::ExchangeContentItem> = планы
+        .par_iter()
+        .flat_map(|(plan, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_exchange_content
+            } else {
+                meta2::parse_exchange_content
+            };
+            разобрать(p, plan, &rel_of(src, p))
+        })
+        .collect();
     let content = без_повторов(
         content,
         |c| &c.path,
@@ -1181,10 +1269,7 @@ fn write_integration(
     report: &mut BuildReport,
 ) -> Result<()> {
     let файлы = |кат: &str| -> Vec<(String, PathBuf)> {
-        корни
-            .iter()
-            .flat_map(|к| category_files(&к.dir, кат))
-            .collect()
+        корни.iter().flat_map(|к| файлы_корня(к, кат)).collect()
     };
     let mut повторы = 0u64;
 
@@ -1192,7 +1277,14 @@ fn write_integration(
     // вопрос «кто пишет в регистр» на доработанной базе отвечает неполно.
     let movements: Vec<integration::RegisterMovement> = файлы("Documents")
         .par_iter()
-        .flat_map(|(name, p)| integration::parse_declared_movements(p, name, &rel_of(src, p)))
+        .flat_map(|(name, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_declared_movements
+            } else {
+                integration::parse_declared_movements
+            };
+            разобрать(p, name, &rel_of(src, p))
+        })
         .collect();
     let movements = без_повторов(
         movements,
@@ -1204,6 +1296,9 @@ fn write_integration(
     let packages: Vec<integration::XdtoPackage> = файлы("XDTOPackages")
         .par_iter()
         .filter_map(|(_, p)| {
+            if это_edt(p) {
+                return meta_edt::parse_xdto_package(p, &rel_of(src, p));
+            }
             // Пакет лежит каталогом-спутником рядом со своим XML — в том же
             // корне, где найден, а не обязательно в основной конфигурации.
             let bin = p.with_extension("").join("Ext").join("Package.bin");
@@ -1219,13 +1314,27 @@ fn write_integration(
 
     let webs: Vec<integration::WebService> = файлы("WebServices")
         .par_iter()
-        .filter_map(|(_, p)| integration::parse_web_service(p, &rel_of(src, p)))
+        .filter_map(|(_, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_web_service
+            } else {
+                integration::parse_web_service
+            };
+            разобрать(p, &rel_of(src, p))
+        })
         .collect();
     let webs = без_повторов(webs, |s| &s.file, |s| s.name.to_lowercase(), &mut повторы);
 
     let https: Vec<integration::HttpService> = файлы("HTTPServices")
         .par_iter()
-        .filter_map(|(_, p)| integration::parse_http_service(p, &rel_of(src, p)))
+        .filter_map(|(_, p)| {
+            let разобрать = if это_edt(p) {
+                meta_edt::parse_http_service
+            } else {
+                integration::parse_http_service
+            };
+            разобрать(p, &rel_of(src, p))
+        })
         .collect();
     let https =
         без_повторов(https, |s| &s.file, |s| s.name.to_lowercase(), &mut повторы);
@@ -1496,7 +1605,13 @@ fn категория_ссылки(каталог: &str) -> Option<&'static str>
 ///
 /// Замер 28.08.2026 на БП: 7 463 формы объектов + 427 общих = 7 890
 /// против 7 874 уникальных форм у прежнего инструмента.
-fn form_files(src: &Path) -> Vec<(String, String, String, PathBuf)> {
+///
+/// В проекте EDT каталоги те же, а файл — `Form.form` прямо в каталоге формы.
+fn form_files(src: &Path, format: SourceFormat) -> Vec<(String, String, String, PathBuf)> {
+    let файл = match format {
+        SourceFormat::Xml => "Ext/Form.xml",
+        SourceFormat::Edt => "Form.form",
+    };
     let mut out = Vec::new();
 
     // Общие формы: у них нет объекта-владельца.
@@ -1506,7 +1621,7 @@ fn form_files(src: &Path) -> Vec<(String, String, String, PathBuf)> {
             if !p.is_dir() {
                 continue;
             }
-            let target = p.join("Ext").join("Form.xml");
+            let target = p.join(файл);
             if target.is_file() {
                 if let Some(name) = p.file_name().and_then(|x| x.to_str()) {
                     out.push((
@@ -1554,7 +1669,7 @@ fn form_files(src: &Path) -> Vec<(String, String, String, PathBuf)> {
                 if !ф_путь.is_dir() {
                     continue;
                 }
-                let target = ф_путь.join("Ext").join("Form.xml");
+                let target = ф_путь.join(файл);
                 if target.is_file() {
                     if let Some(форма) = ф.file_name().to_str() {
                         out.push((объект.clone(), категория.clone(), форма.to_string(), target));
@@ -1577,12 +1692,19 @@ fn write_forms(
     корни: &[extensions::Корень],
     report: &mut BuildReport,
 ) -> Result<()> {
-    let файлы: Vec<(String, String, String, PathBuf)> =
-        корни.iter().flat_map(|к| form_files(&к.dir)).collect();
+    let файлы: Vec<(String, String, String, PathBuf)> = корни
+        .iter()
+        .flat_map(|к| form_files(&к.dir, к.format))
+        .collect();
     let элементы: Vec<forms::FormElement> = файлы
         .par_iter()
         .flat_map(|(объект, категория, форма, путь)| {
-            forms::parse_form(путь, объект, категория, форма, &rel_of(src, путь))
+            let разобрать = if это_edt(путь) {
+                meta_edt::parse_form
+            } else {
+                forms::parse_form
+            };
+            разобрать(путь, объект, категория, форма, &rel_of(src, путь))
         })
         .collect();
     // Заимствованная форма выгружается в расширение целиком, с элементами
@@ -1659,7 +1781,7 @@ fn write_dcs(
     let файлы: Vec<(&Path, dcs::TemplateFile)> = корни
         .iter()
         .flat_map(|к| {
-            dcs::files(&к.dir)
+            dcs::files(&к.dir, к.format)
                 .into_iter()
                 .map(move |f| (к.dir.as_path(), f))
         })
@@ -2606,6 +2728,96 @@ mod tests {
             &справочник("Товар", true, &["Артикул"], &["Дор_Поставщик"]),
         );
         src
+    }
+
+    /// Проект EDT с расширением собирается из корня проекта, а не только из
+    /// `src`, и адреса в индексе считаются от найденного `src`.
+    #[test]
+    fn проект_edt_с_расширением_индексируется() {
+        let dir = std::env::temp_dir().join("gyrfalcon-build-edt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        записать(
+            &src.join("Configuration/Configuration.mdo"),
+            "<m:Configuration><name>Тест</name><languages><name>Русский</name>\
+             <synonym><key>ru</key><value>Русский</value></synonym></languages></m:Configuration>",
+        );
+        записать(
+            &src.join("CommonModules/Общий/Общий.mdo"),
+            "<m:CommonModule><name>Общий</name><server>true</server></m:CommonModule>",
+        );
+        записать(
+            &src.join("CommonModules/Общий/Module.bsl"),
+            "Процедура Считать() Экспорт\nКонецПроцедуры\n",
+        );
+        записать(
+            &src.join("Catalogs/Товар/Товар.mdo"),
+            "<m:Catalog><name>Товар</name><attributes><name>Артикул</name>\
+             <type><types>String</types></type></attributes></m:Catalog>",
+        );
+        записать(
+            &src.join("Roles/Чтение/Чтение.mdo"),
+            "<m:Role><name>Чтение</name></m:Role>",
+        );
+        записать(
+            &src.join("Roles/Чтение/Rights.rights"),
+            "<Rights><object><name>Catalog.Товар</name>\
+             <right><name>Read</name><value>true</value></right></object></Rights>",
+        );
+        let ext = dir.join("ext/proj1/src");
+        записать(
+            &ext.join("Configuration/Configuration.mdo"),
+            "<m:Configuration><name>Доработка</name><namePrefix>Дор_</namePrefix>\
+             <configurationExtensionPurpose>Customization</configurationExtensionPurpose>\
+             </m:Configuration>",
+        );
+        записать(
+            &ext.join("CommonModules/Общий/Module.bsl"),
+            "&После(\"Считать\")\nПроцедура Дор_Считать()\nКонецПроцедуры\n",
+        );
+        записать(
+            &ext.join("Catalogs/Товар/Товар.mdo"),
+            "<m:Catalog><name>Товар</name><objectBelonging>Adopted</objectBelonging>\
+             <attributes><name>Артикул</name><objectBelonging>Adopted</objectBelonging></attributes>\
+             <attributes><name>Дор_Цвет</name></attributes></m:Catalog>",
+        );
+
+        let db = dir.join("index.db");
+        let r = build(&dir, &db, None).unwrap();
+        assert_eq!(r.format, Some(SourceFormat::Edt));
+        assert_eq!((r.modules, r.extensions, r.role_rights), (2, 1, 1));
+        // Заимствованный реквизит не задваивается, свой — записан.
+        assert_eq!(r.attributes, 2);
+        assert_eq!((r.extension_overrides, r.extension_unresolved), (1, 0));
+
+        let conn = Connection::open(&db).unwrap();
+        let строка = |sql: &str| -> String { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            строка("SELECT name || '|' || name_prefix || '|' || rel_root FROM extensions"),
+            "Доработка|Дор_|../ext/proj1/src"
+        );
+        assert_eq!(
+            строка("SELECT belonging FROM extension_objects WHERE object_name='Товар'"),
+            "adopted"
+        );
+        assert_eq!(
+            строка("SELECT synonym FROM object_synonyms WHERE category='Languages'"),
+            "Русский"
+        );
+        let корень = строка("SELECT value FROM index_meta WHERE key='source_path'");
+        assert_eq!(PathBuf::from(&корень), src);
+
+        // Правка `.mdo` делает индекс устаревшим: раньше сторож смотрел
+        // только на `.bsl` и `.xml`.
+        let известные = extension_roots(&conn);
+        let свежесть = crate::freshness::check(1, &корень, "", &известные);
+        assert!(
+            свежесть.examples.len() == 3 && свежесть.changed > 5,
+            "{свежесть:?}"
+        );
+        assert!(свежесть.missing_extensions.is_empty(), "{свежесть:?}");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

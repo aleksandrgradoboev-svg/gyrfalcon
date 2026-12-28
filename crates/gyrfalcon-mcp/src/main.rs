@@ -110,7 +110,8 @@ fn print_help() {
                       --server-url — роли под один сервер по адресу (профиль all)
   skill               напечатать скилл с отметкой версии (то же, что кладёт install)
   status              состояние переноса схемы индекса
-  build <путь> --out <файл> [--dict <словарь.db>]  собрать индекс: код, метаданные, семантика
+  build <путь> --out <файл> [--dict <словарь.db>]  собрать индекс: код, метаданные, семантика;
+                      <путь> — XML-выгрузка или проект 1C:EDT
   kb sync --db <индекс> --source-id <id> --src <путь>  обновить дополнительный Ext/Help источник проекта
   kb refresh --db <индекс>  дополнить существующий индекс справкой из его source_path
   kb remove --db <индекс> --source-id <id>  отключить только этот источник
@@ -837,7 +838,7 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
                 f.vanished_extensions.join(", ")
             ));
         }
-        // Обход считает и .xml, а инкремент их не берёт: показываем оба
+        // Обход считает и метаданные, а инкремент их не берёт: показываем оба
         // числа, чтобы «учтено меньше, чем изменилось» не выглядело потерей.
         файлы = собрать_изменившиеся(&src, info.built_at);
         println!(
@@ -847,7 +848,7 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
         );
         if файлы.is_empty() {
             return Err(
-                "изменились только метаданные (.xml) — нужна полная сборка:                  gyrfalcon build <путь> --out <файл>"
+                "изменились только метаданные (.xml, .mdo и другие) — нужна полная сборка: gyrfalcon build <путь> --out <файл>"
                     .into(),
             );
         }
@@ -1027,6 +1028,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 
     let r = gyrfalcon_index::build(&src, &out, dict.as_deref()).map_err(|e| e.to_string())?;
 
+    if r.format == Some(gyrfalcon_index::layout::SourceFormat::Edt) {
+        println!("Раскладка: проект 1C:EDT");
+    }
     println!("Модулей   {}", r.modules);
     println!("Методов   {}", r.methods);
     println!("Справка Ext/Help: HTML {}, сырого HTML байт {}, хэшировано {}, разобрано {}, добавлено {}, пропущено коротких {}, не прочитано {}, заголовочных {}, повторов текста {}, байт текста {}",

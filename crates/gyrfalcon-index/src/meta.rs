@@ -559,7 +559,7 @@ fn strip_ns(t: &str) -> &str {
 /// Стоила эта разница дорого: 398 определяемых типов из 481 лежали у нас
 /// в чужой форме, а прошлая сверка показывала `OK 481/481` — потому что
 /// сверяла ИМЕНА, а не значения. Поймано только на сборке `metadata_references`.
-fn strip_suffix(t: &str) -> String {
+pub(crate) fn strip_suffix(t: &str) -> String {
     let Some((head, tail)) = t.split_once('.') else {
         return t.to_string();
     };

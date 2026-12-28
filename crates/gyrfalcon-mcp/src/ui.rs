@@ -206,9 +206,15 @@ pub fn movements_data(conn: &Connection, limit: usize) -> Result<Value, String> 
 ///
 /// На БП это 588 подсистем и **пять уровней** вложенности — глубина,
 /// которую плоский список теряет целиком.
+///
+/// В проекте EDT файл лежит в каталоге своей подсистемы (`…/Б/Б.mdo`): уровни
+/// заданы каталогами, имя файла повторяет последний.
 fn путь_подсистемы(файл: &str) -> Vec<String> {
-    файл
-        .trim_end_matches(".xml")
+    let уровни = match файл.strip_suffix(".mdo") {
+        Some(без_хвоста) => без_хвоста.rsplit_once('/').map_or("", |(к, _)| к),
+        None => файл.trim_end_matches(".xml"),
+    };
+    уровни
         .split('/')
         .filter(|ч| !ч.is_empty() && *ч != "Subsystems")
         .map(str::to_string)
@@ -434,6 +440,16 @@ mod tests {
         let links = v["links"].as_array().unwrap();
         for l in links {
             assert_eq!(l["from"], "ОперацияБух");
+        }
+    }
+
+    #[test]
+    fn вложенность_подсистем_одна_в_обеих_раскладках() {
+        for файл in [
+            "Subsystems/А/Subsystems/Б.xml",
+            "Subsystems/А/Subsystems/Б/Б.mdo",
+        ] {
+            assert_eq!(путь_подсистемы(файл), ["А", "Б"], "{файл}");
         }
     }
 
